@@ -1,0 +1,1 @@
+{"name":"itec-os-simulator","version":"1.0.0","description":"Scenario-driven mini OS simulator (kernel, processes, threads, FCFS and Round Robin)","scripts":{"start":"npx --yes serve .","test":"node tests/engine.test.js"},"license":"MIT"}

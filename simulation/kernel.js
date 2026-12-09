@@ -1,0 +1,48 @@
+(function(){const OS=window.OS=window.OS||{},K=OS.kernel={};
+const P=(s,id)=>s.procs.find(p=>p.pid===id),T=(s,id)=>s.threads.find(t=>t.tid===id);
+const bad=m=>({ok:false,msg:m}),num=(v,d)=>(v===undefined||v===null||v==='')?d:Number(v);
+const int=(v,a,b)=>Number.isInteger(v)&&v>=a&&v<=b;
+K.P=P;K.T=T;
+K.event=(s,call,id,res,why)=>{s.mode='Kernel';s.log.push({tick:s.tick,call,id,res,why:why||'',mode:'Kernel'});};
+K.mkThread=(s,pid,name,work)=>{const n=s.nextTid++;const t={tid:n,pid,name,state:P(s,pid).state==='New'?'New':'Ready',work,left:work,joinOn:null,regs:{PC:0x4000+n*16,SP:0x7fff0000-n*0x1000,AX:0}};s.threads.push(t);return t;};
+K.wake=(s,tid)=>s.threads.filter(t=>t.joinOn===tid).forEach(t=>{t.joinOn=null;t.state='Ready';K.event(s,'JoinThread','T'+t.tid,`T${tid} finished, T${t.tid} resumes`,`T${t.tid} was joined on T${tid}. Join waits until the target thread ends, so it woke up now.`);});
+K.finish=(s,p,time,killed)=>{p.state='Terminated';p.finish=time;p.killed=!!killed;s.readyQ=s.readyQ.filter(x=>x!==p.pid);if(s.running===p.pid)s.running=null;
+ s.threads.filter(t=>t.pid===p.pid&&t.state!=='Terminated').forEach(t=>{t.state='Terminated';t.joinOn=null;K.wake(s,t.tid);});};
+const H={};
+H.CreateProcess=(s,a)=>{const burst=num(a.burst),arr=num(a.arrival,s.tick),ioAt=num(a.ioAt,0),ioDur=num(a.ioDur,0),ppid=num(a.ppid,0);
+ if(!int(burst,1,30))return bad('Burst must be a whole number 1–30');
+ if(!int(arr,0,999))return bad('Arrival must be a whole number ≥ 0');
+ if(ioDur&&!(int(ioDur,1,20)&&int(ioAt,1,burst-1)))return bad('I/O needs duration 1–20 and a start between 1 and burst−1');
+ if(ppid&&!(P(s,ppid)&&P(s,ppid).state!=='Terminated'))return bad('Parent PID is not an active process');
+ const pid=s.nextPid++,at=Math.max(arr,s.tick);
+ const p={pid,ppid,name:String(a.name||'Proc'+pid).trim().slice(0,14)||'Proc'+pid,state:'New',arrival:at,burst,remaining:burst,io:ioDur?{at:ioAt,dur:ioDur}:null,ioDone:false,ioLeft:0,firstRun:null,finish:null,killed:false,regs:{PC:0x1000+pid*0x100,SP:0x7ffe0000-pid*0x10000,AX:0,BX:0}};
+ s.procs.push(p);K.mkThread(s,pid,'main',0);
+ return{ok:true,id:'P'+pid,msg:`PCB created for ${p.name}${ppid?' (child of P'+ppid+')':''}, arrives t=${at}`,why:`Created P${pid} in state New; the kernel admits it to the Ready queue at its arrival time (t=${at}).`};};
+H.EditProcess=(s,a)=>{const p=P(s,num(a.pid));if(!p||p.state==='Terminated')return bad('Choose an active process');
+ const nm=String(a.name===undefined?p.name:a.name).trim().slice(0,14);if(!nm)return bad('Name cannot be empty');
+ if(p.firstRun!=null){p.name=nm;return{ok:true,id:'P'+p.pid,msg:'name updated',why:`P${p.pid} has already run, so only its name can change.`};}
+ const burst=num(a.burst,p.burst),ioDur=a.ioDur===undefined?(p.io?p.io.dur:0):num(a.ioDur,0),ioAt=a.ioAt===undefined?(p.io?p.io.at:0):num(a.ioAt,0),ppid=a.ppid===undefined?p.ppid:num(a.ppid,0),arr=p.state==='New'?num(a.arrival,p.arrival):p.arrival;
+ if(!int(burst,1,30))return bad('Burst must be a whole number 1–30');
+ if(!int(arr,s.tick,999))return bad('Arrival must be a whole number ≥ current tick ('+s.tick+')');
+ if(ioDur&&!(int(ioDur,1,20)&&int(ioAt,1,burst-1)))return bad(p.io&&a.ioAt===undefined?`Burst must be larger than ${p.io.at}, where this process does its I/O`:'I/O needs duration 1–20 and a start between 1 and burst−1');
+ if(ppid){if(ppid===p.pid)return bad('A process cannot be its own parent');let q=P(s,ppid);if(!q||q.state==='Terminated')return bad('Parent PID is not an active process');for(;q;q=P(s,q.ppid))if(q.pid===p.pid)return bad('That parent would create a loop');}
+ Object.assign(p,{name:nm,arrival:arr,burst,remaining:burst,ppid,io:ioDur?{at:ioAt,dur:ioDur}:null,ioDone:false});
+ return{ok:true,id:'P'+p.pid,msg:`PCB of ${nm} updated`,why:`The PCB of P${p.pid} was edited before it ran, so its burst, I/O and arrival use the new values.`};};
+H.TerminateProcess=(s,a)=>{const p=P(s,a.pid);if(!p)return bad('No such process');if(p.state==='Terminated')return bad('Already terminated');
+ K.finish(s,p,s.tick,true);return{ok:true,id:'P'+p.pid,msg:`${p.name} terminated by request`,why:`P${p.pid} was terminated by the user via the TerminateProcess system call. Its PCB resources are released and its threads end.`};};
+H.CreateThread=(s,a)=>{const p=P(s,a.pid),w=num(a.work,2);if(!p||p.state==='Terminated')return bad('Choose an active process');if(!int(w,1,20))return bad('Thread work must be 1–20');
+ const t=K.mkThread(s,p.pid,String(a.name||'worker').trim().slice(0,12)||'worker',w);return{ok:true,id:'T'+t.tid,msg:`TCB created in P${p.pid}`,why:`T${t.tid} shares P${p.pid}'s memory and files but gets its own registers and stack.`};};
+H.JoinThread=(s,a)=>{const tg=T(s,a.tid);if(!tg)return bad('No such target thread');const by=a.by?T(s,a.by):s.threads.find(t=>t.pid===tg.pid&&t.name==='main');
+ if(!by||by.state==='Terminated')return bad('Caller thread is not active');if(by.tid===tg.tid)return bad('A thread cannot join itself');
+ if(tg.state==='Terminated')return{ok:true,id:'T'+by.tid,msg:`T${tg.tid} already finished; join returns at once`};
+ by.state='Waiting';by.joinOn=tg.tid;return{ok:true,id:'T'+by.tid,msg:`T${by.tid} waits for T${tg.tid}`,why:`T${by.tid} called join on T${tg.tid}, so it blocks until T${tg.tid} terminates.`};};
+H.IORequest=(s,a)=>{const p=P(s,a.pid),d=num(a.dur,2);if(!p)return bad('No such process');if(s.running!==p.pid)return bad('Only the Running process can issue an I/O request');if(!int(d,1,20))return bad('I/O duration must be 1–20');
+ p.state='Waiting';p.ioLeft=d+1;s.running=null;return{ok:true,id:'P'+p.pid,msg:`P${p.pid} waits ${d} ticks for I/O`,why:`P${p.pid} asked for I/O, so it left the CPU and became Waiting until the device finishes.`};};
+H.Yield=(s,a)=>{const p=P(s,a.pid);if(!p)return bad('No such process');if(s.running!==p.pid)return bad('Only the Running process can yield');
+ p.state='Ready';s.readyQ.push(p.pid);s.running=null;return{ok:true,id:'P'+p.pid,msg:`P${p.pid} yielded the CPU`,why:`P${p.pid} voluntarily gave up the CPU, so it went to the back of the Ready queue.`};};
+K.names=Object.keys(H);
+K.sys=(s,name,a)=>{a=a||{};s.mode='Kernel';s.log.push({tick:s.tick,call:'trap',id:'-',res:'User Mode → Kernel Mode',why:'A system call is the only way user code asks the kernel for service.',mode:'Kernel'});
+ let r;try{r=H[name](s,a);}catch(e){r=bad(e.message);}
+ s.log.push({tick:s.tick,call:name,id:r.id||'-',res:(r.ok?'OK: ':'ERROR: ')+r.msg,why:r.why||'',mode:'Kernel',sys:true});
+ s.log.push({tick:s.tick,call:'return',id:'-',res:'Kernel Mode → User Mode',why:'',mode:'User'});return r;};
+})();
